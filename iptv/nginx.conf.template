@@ -1,0 +1,14 @@
+# Playlist, guide and logos, plus the upload of the TV's reachability report.
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+
+    location = /report/${REPORT_KEY} {
+        alias /report/home.txt;
+        client_max_body_size 1m;
+        client_body_temp_path /report/tmp;
+        dav_methods PUT;
+        dav_access user:rw group:r all:r;
+        limit_except PUT { deny all; }
+    }
+}

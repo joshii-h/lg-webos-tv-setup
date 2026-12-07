@@ -6,8 +6,13 @@ services:
     container_name: iptv
     restart: unless-stopped
     mem_limit: 32m
+    environment:
+      # Secret path the TV uploads its reachability report to (tv-home-check.sh).
+      - REPORT_KEY=${REPORT_KEY:?set REPORT_KEY in .env}
     volumes:
       - ./out:/usr/share/nginx/html:ro
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./report:/report
     networks:
       - proxy
     labels:

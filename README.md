@@ -234,6 +234,14 @@ python3 build_dach.py --base-url https://iptv.example.org --auto-lang deu --extr
   --ffmpeg "docker exec iptv-deint timeout 100 ffmpeg"
 ```
 
+The machine that builds the list may reach streams the TV cannot, and the other way
+round (geo-blocking). [`iptv/tv-home-check.sh`](iptv/tv-home-check.sh) goes to
+`/var/lib/webosbrew/init.d/` on the TV: at every boot it requests each stream in
+`home-check.txt` once and uploads the result to the nginx container (secret path,
+`REPORT_KEY` in `.env`). With `--home-report report/home.txt` the script then prefers
+streams the TV can reach and sends the others through the relay as they are, only the
+audio is re-encoded.
+
 Channel logos are copied to `out/logos/` and the playlist points there. Most logos
 in the iptv-org lists sit on imgur, which answers the requests of a TV web app with
 HTTP 429, so they would stay blank otherwise.

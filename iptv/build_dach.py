@@ -281,8 +281,33 @@ def find_interlaced(selected, ffmpeg, cache_path):
     return count
 
 
+def read_home_report(path):
+    """Stream URL -> reachable from the TV, from the report tv-home-check.sh uploads.
+
+    Only a refusal (HTTP 4xx) counts as blocked, a timeout proves nothing.
+    """
+    try:
+        if time.time() - os.path.getmtime(path) > 30 * 86400:
+            return {}
+        with open(path, encoding="utf-8", errors="replace") as f:
+            rows = [line.split(None, 1) for line in f]
+    except OSError:
+        return {}
+    home = {}
+    for row in rows:
+        if len(row) == 2 and row[0].isdigit():
+            code = int(row[0])
+            if 200 <= code < 300 or 400 <= code < 500:
+                home[row[1].strip()] = code < 300
+    return home
+
+
 def deint_config(selected, prefix):
-    """MediaMTX configuration: one on-demand ffmpeg per stream to deinterlace."""
+    """MediaMTX configuration: one on-demand ffmpeg per relayed stream.
+
+    Streams marked "deint" are deinterlaced and re-encoded, streams marked
+    "relay" (blocked at home) are passed on as they are.
+    """
     lines = [
         "# Written by build_dach.py, do not edit.",
         "logLevel: warn", "rtmp: no", "webrtc: no", "srt: no",
@@ -291,15 +316,21 @@ def deint_config(selected, prefix):
         "paths:",
     ]
     for w, c in selected:
-        if "deint" not in c:
+        if "deint" not in c and not c.get("relay"):
             continue
-        rate = "4M" if c["deint"] <= 576 else "8M"
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-reconnect", "1",
-               "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] + ffmpeg_input(c) + [
-            "-vf", "bwdif=mode=send_frame:parity=auto:deint=all",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", rate,
-            "-bufsize", rate, "-g", "50", "-c:a", "aac", "-b:a", "128k",
-            "-f", "rtsp", "-rtsp_transport", "tcp"]
+               "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] + ffmpeg_input(c)
+        if "deint" in c:
+            rate = "4M" if c["deint"] <= 576 else "8M"
+            cmd += ["-vf", "bwdif=mode=send_frame:parity=auto:deint=all",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", rate,
+                    "-bufsize", rate, "-g", "50", "-c:a", "aac", "-b:a", "128k"]
+        else:
+            # The picture is passed on untouched; AAC from MPEG-TS has to be
+            # encoded again to fit into RTSP.
+            # Without -map ffmpeg takes the best quality level on its own.
+            cmd += ["-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]
+        cmd += ["-f", "rtsp", "-rtsp_transport", "tcp"]
         command = " ".join(shlex.quote(a) for a in cmd) + " rtsp://localhost:8554/$MTX_PATH"
         lines += [
             f"  {json.dumps(prefix + '/' + c['slug'])}:",
@@ -390,7 +421,7 @@ def auto_channels(entries, known, skip):
 
 
 def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None, extra=False,
-                   deint=None):
+                   deint=None, home_report=None):
     by_id = {}
     sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
     if auto_lang:
@@ -426,15 +457,33 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             for c, ok in zip(flat, pool.map(alive, flat)):
                 c["alive"] = ok
 
-    selected = []
+    # A stream the TV cannot reach comes last, however good it looks from here.
+    home = read_home_report(home_report) if home_report else {}
+    selected, to_check = [], []
     for w, cands in picks:
-        live = sorted((c for c in cands if c.get("alive", True)), key=score, reverse=True)
+        live = sorted((c for c in cands if c.get("alive", True)),
+                      key=lambda c: (home.get(c["url"]) is not False, score(c)), reverse=True)
+        to_check += [c["url"] for c in live if not stream_headers(c)]
+        if live and deint and home.get(live[0]["url"]) is not False:
+            # With a relay at hand, a blocked HD stream beats a reachable one
+            # that is not known to be HD.
+            best = max(live, key=score)
+            if (home.get(best["url"]) is False and best.get("height", 0) >= 720
+                    and live[0].get("height", 0) < 720):
+                live.insert(0, best)
         if live:
             selected.append((w, dict(live[0])))
         elif cands:
             dead.append(w["name"])
-    n_deint = 0
+    if out_dir:
+        write_atomic(os.path.join(out_dir, "home-check.txt"),
+                     "".join(u + "\n" for u in dict.fromkeys(to_check)))
+    n_deint = n_relay = 0
     if deint:
+        for w, c in selected:
+            if home.get(c["url"]) is False:
+                c["relay"] = True
+                n_relay += 1
         # deint["url"] ends in the MediaMTX path prefix, e.g. https://host/live/<secret>.
         prefix = deint["url"].split("/", 3)[3].strip("/")
         for w, c in selected:
@@ -453,7 +502,7 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             "tvg-id": w["epg"], "tvg-name": w["name"],
             "tvg-logo": logo, "group-title": w["group"],
         }
-        relayed = "deint" in c
+        relayed = "deint" in c or c.get("relay")
         for k in ("http-user-agent", "http-referrer"):
             if c["attrs"].get(k) and not relayed:
                 attrs[k] = c["attrs"][k]
@@ -465,7 +514,7 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             lines.extend(c["opts"])
             lines.append(c["url"])
         chosen.append(w)
-    return "\n".join(lines) + "\n", chosen, missing, dead, n_deint
+    return "\n".join(lines) + "\n", chosen, missing, dead, (n_deint, n_relay)
 
 
 def build_epg(chosen, days):
@@ -533,6 +582,9 @@ def main():
     ap.add_argument("--deint-url", metavar="URL",
                     help="public URL of the MediaMTX relay including a secret path, e.g. "
                          "https://host/live/<secret>; streams with unflagged interlacing go through it")
+    ap.add_argument("--home-report", metavar="FILE",
+                    help="report uploaded by tv-home-check.sh: streams the TV cannot reach lose "
+                         "against ones it can, or go through the relay if there is no other")
     ap.add_argument("--deint-dir", default=os.path.join(here, "deint"),
                     help="where mediamtx.yml and the detection cache are written")
     ap.add_argument("--ffmpeg", default="ffmpeg",
@@ -547,7 +599,7 @@ def main():
         deint = {"url": args.deint_url, "dir": args.deint_dir, "ffmpeg": args.ffmpeg}
     playlist, chosen, missing, dead, n_deint = build_playlist(
         wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip, args.out,
-        args.extra, deint)
+        args.extra, deint, args.home_report)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)
@@ -560,7 +612,7 @@ def main():
     print(f"{datetime.now():%Y-%m-%d %H:%M} channels {len(chosen)} "
           f"({len(wanted)} from channels.conf), {len(chosen) - len(no_guide)} with guide, "
           f"programmes {n_prog}, guide {len(xml) // 1024} KiB, "
-          f"{n_deint} deinterlaced, {time.time() - started:.0f} s")
+          f"{n_deint[0]} deinterlaced, {n_deint[1]} relayed, {time.time() - started:.0f} s")
     named = {w["name"] for w in wanted}
     for label, names in (("not in playlists", missing), ("no working stream", dead),
                          ("no guide data", no_guide)):
