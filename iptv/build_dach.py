@@ -143,6 +143,10 @@ def alive(entry):
     heights = [int(h) for h in re.findall(rb"RESOLUTION=\d+x(\d+)", body)]
     if heights:
         entry["height"] = max(heights)
+    # Audio as a separate track without codec information (Pluto TV): the TV
+    # app plays such a stream without sound.
+    if re.search(rb"#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*URI=", body) and b"CODECS=" not in body:
+        entry["split_audio"] = True
     return len(body) > 0
 
 
@@ -310,7 +314,7 @@ def deint_config(selected, prefix):
     """
     lines = [
         "# Written by build_dach.py, do not edit.",
-        "logLevel: warn", "rtmp: no", "webrtc: no", "srt: no",
+        "logLevel: info", "rtmp: no", "webrtc: no", "srt: no",
         "hls: yes", "hlsAddress: :8888", "hlsVariant: mpegts",
         "hlsSegmentCount: 7", "hlsSegmentDuration: 2s", "hlsAlwaysRemux: no",
         "paths:",
@@ -483,7 +487,7 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
     n_deint = n_relay = 0
     if deint:
         for w, c in selected:
-            if home.get(c["url"]) is False:
+            if home.get(c["url"]) is False or c.get("split_audio"):
                 c["relay"] = True
                 n_relay += 1
         # deint["url"] ends in the MediaMTX path prefix, e.g. https://host/live/<secret>.
@@ -492,7 +496,15 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             c["slug"] = re.sub(r"[^a-z0-9]+", "", w["pid"].lower()) or hashlib.sha1(
                 w["pid"].encode()).hexdigest()[:10]
         n_deint = find_interlaced(selected, deint["ffmpeg"], os.path.join(deint["dir"], "cache.json"))
-        write_atomic(os.path.join(deint["dir"], "mediamtx.yml"), deint_config(selected, prefix))
+        # MediaMTX reloads the file when it changes; leave it alone otherwise.
+        config, config_path = deint_config(selected, prefix), os.path.join(deint["dir"], "mediamtx.yml")
+        try:
+            with open(config_path, encoding="utf-8") as f:
+                unchanged = f.read() == config
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            write_atomic(config_path, config)
 
     lines = [f'#EXTM3U url-tvg="{base_url}/dach-epg.xml"']
     chosen = []
@@ -590,7 +602,7 @@ def main():
     ap.add_argument("--deint-dir", default=os.path.join(here, "deint"),
                     help="where mediamtx.yml and the detection cache are written")
     ap.add_argument("--ffmpeg", default="ffmpeg",
-                    help="ffmpeg command for the detection, e.g. 'docker exec iptv-deint ffmpeg'")
+                    help="ffmpeg command for the detection, e.g. 'docker exec iptv-deint timeout -s KILL 100 ffmpeg'")
     args = ap.parse_args()
 
     started = time.time()

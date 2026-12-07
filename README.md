@@ -231,7 +231,7 @@ end of the URL so nobody else can use the relay:
 ```sh
 python3 build_dach.py --base-url https://iptv.example.org --auto-lang deu --extra \
   --deint-url https://iptv.example.org/live/<secret> \
-  --ffmpeg "docker exec iptv-deint timeout 100 ffmpeg"
+  --ffmpeg "docker exec iptv-deint timeout -s KILL 100 ffmpeg"
 ```
 
 The machine that builds the list may reach streams the TV cannot, and the other way
@@ -241,6 +241,10 @@ round (geo-blocking). [`iptv/tv-home-check.sh`](iptv/tv-home-check.sh) goes to
 `REPORT_KEY` in `.env`). With `--home-report report/home.txt` the script then prefers
 streams the TV can reach and sends the others through the relay as they are, only the
 audio is re-encoded.
+
+Streams that carry the audio as a separate track without codec information (all of
+Pluto TV) play without sound in the TV app. They go through the relay as well, which
+puts picture and sound back into one stream.
 
 Channel logos are copied to `out/logos/` and the playlist points there. Most logos
 in the iptv-org lists sit on imgur, which answers the requests of a TV web app with
