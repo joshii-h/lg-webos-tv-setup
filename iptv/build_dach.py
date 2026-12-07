@@ -458,12 +458,14 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
                 c["alive"] = ok
 
     # A stream the TV cannot reach comes last, however good it looks from here.
+    # One that only the TV can reach counts as working and is played directly.
     home = read_home_report(home_report) if home_report else {}
     selected, to_check = [], []
     for w, cands in picks:
-        live = sorted((c for c in cands if c.get("alive", True)),
+        live = sorted((c for c in cands if c.get("alive", True)
+                       or (home.get(c["url"]) and re.search(r"\.(?:m3u8|mpd|ts)\b", c["url"]))),
                       key=lambda c: (home.get(c["url"]) is not False, score(c)), reverse=True)
-        to_check += [c["url"] for c in live if not stream_headers(c)]
+        to_check += [c["url"] for c in cands if not stream_headers(c)]
         if live and deint and home.get(live[0]["url"]) is not False:
             # With a relay at hand, a blocked HD stream beats a reachable one
             # that is not known to be HD.
