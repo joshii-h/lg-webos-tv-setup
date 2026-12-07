@@ -215,6 +215,10 @@ categories (`AUTO_GROUPS` in the script). Lines `!group <category>` and `!id <pl
 in `channels.conf` leave channels out again. That list is of mixed origin; most of
 those channels have no guide data.
 
+Channel logos are copied to `out/logos/` and the playlist points there. Most logos
+in the iptv-org lists sit on imgur, which answers the requests of a TV web app with
+HTTP 429, so they would stay blank otherwise.
+
 Run it twice a day on any always-on machine and serve `out/` over HTTPS
 ([`iptv/docker-compose.yaml`](iptv/docker-compose.yaml) for nginx behind Traefik):
 

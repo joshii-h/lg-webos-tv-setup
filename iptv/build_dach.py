@@ -10,6 +10,7 @@ Standard library only. Run daily (stream URLs and guide data both go stale).
 """
 import argparse
 import concurrent.futures
+import hashlib
 import html
 import os
 import re
@@ -124,6 +125,34 @@ def alive(entry):
     return len(body) > 0
 
 
+def mirror_logo(url, out_dir, base_url):
+    """Copy a logo next to the playlist once and return its new address.
+
+    Image hosts such as imgur refuse the requests a TV web app makes, so the
+    logos are served from the same place as the playlist. On failure the
+    original address stays.
+    """
+    ext = os.path.splitext(url.split("?")[0])[1].lower()
+    if ext not in (".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"):
+        ext = ".png"
+    name = hashlib.sha1(url.encode()).hexdigest()[:16] + ext
+    path = os.path.join(out_dir, "logos", name)
+    if not os.path.exists(path):
+        try:
+            data = fetch(url, timeout=15, limit=2_000_000, headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"})
+            if len(data) < 100 or data.lstrip()[:15].lower().startswith((b"<!doctype html", b"<html")):
+                return url
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+        except Exception:
+            return url
+    return f"{base_url}/logos/{name}"
+
+
 def clean_title(title):
     """'ZDFneo (1080p) [Geo-blocked]' -> 'ZDFneo'."""
     title = re.sub(r"\s*\[[^\]]*\]", "", title)
@@ -151,7 +180,7 @@ def auto_channels(entries, known, skip):
     return sorted(found.values(), key=lambda w: (order.index(w["group"]), w["name"].lower()))
 
 
-def build_playlist(wanted, base_url, check, auto_lang=None, skip=None):
+def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None):
     by_id = {}
     sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
     if auto_lang:
@@ -194,9 +223,12 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None):
                 dead.append(w["name"])
             continue
         c = live[0]
+        logo = c["attrs"].get("tvg-logo", "")
+        if logo and out_dir:
+            logo = mirror_logo(logo, out_dir, base_url)
         attrs = {
             "tvg-id": w["epg"], "tvg-name": w["name"],
-            "tvg-logo": c["attrs"].get("tvg-logo", ""), "group-title": w["group"],
+            "tvg-logo": logo, "group-title": w["group"],
         }
         for k in ("http-user-agent", "http-referrer"):
             if c["attrs"].get(k):
@@ -275,7 +307,7 @@ def main():
     wanted, skip = read_config(args.config)
     os.makedirs(args.out, exist_ok=True)
     playlist, chosen, missing, dead = build_playlist(
-        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip)
+        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip, args.out)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)
