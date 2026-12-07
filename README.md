@@ -190,6 +190,37 @@ uses the same app ID as the official app, so uninstall the official one first
 Accounts need to sign in again; several accounts work as usual. Because it is
 installed under `/media/developer`, the LG store does not update it.
 
+## 6. Free-to-air TV over IPTV
+
+The [webOS IPTV Player](https://github.com/lennylxx/webos-iptv-player) (Homebrew
+Channel repo) plays M3U playlists. The raw
+[iptv-org](https://github.com/iptv-org/iptv) country lists work, but they carry
+hundreds of channels of mixed origin, English categories and no guide, and the
+full XMLTV guides are 30-60 MB each, too much for a TV with 1.7 GB RAM.
+
+[`iptv/build_dach.py`](iptv/build_dach.py) builds a small curated list instead:
+
+- channels and order come from [`iptv/channels.conf`](iptv/channels.conf)
+  (free-to-air broadcasters for CH/DE/AT; edit to taste),
+- per channel the best stream that currently answers is picked, dead ones are
+  skipped until they come back,
+- the guide from iptv-epg.org is cut down to these channels and three days
+  (about 3 MB), with ids rewritten so playlist and guide match exactly,
+- the playlist header points at the guide (`url-tvg`), so the player finds it
+  on its own.
+
+Run it twice a day on any always-on machine and serve `out/` over HTTPS
+([`iptv/docker-compose.yaml`](iptv/docker-compose.yaml) for nginx behind Traefik):
+
+```sh
+python3 build_dach.py --base-url https://iptv.example.org
+# cron: 40 5,17 * * * cd /path/to/iptv && python3 build_dach.py --base-url https://iptv.example.org >> build.log 2>&1
+```
+
+Then add `https://iptv.example.org/dach.m3u` as the only playlist in the player.
+The liveness check runs where the script runs: a stream that is geo-blocked
+there is dropped even if it would play at home, and the other way round.
+
 ## Helpers
 
 - [`tv/measure.sh`](tv/measure.sh): available RAM, swap, process count and launch times

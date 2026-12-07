@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Build a curated IPTV playlist plus a matching, trimmed XMLTV guide.
+
+Reads channels.conf, picks the best working stream per channel from the
+iptv-org country playlists, and writes
+  <out>/dach.m3u      playlist, tvg-id == guide channel id, url-tvg header set
+  <out>/dach-epg.xml  guide for exactly these channels, a few days only
+
+Standard library only. Run daily (stream URLs and guide data both go stale).
+"""
+import argparse
+import concurrent.futures
+import html
+import os
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+PLAYLIST_URL = "https://iptv-org.github.io/iptv/countries/{cc}.m3u"
+EPG_URL = "https://iptv-epg.org/files/epg-{cc}.xml"
+COUNTRIES = ("ch", "de", "at")
+UA = "Mozilla/5.0 (X11; Linux x86_64) dach-playlist-builder"
+ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
+
+
+def fetch(url, timeout=120, limit=None, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit) if limit else r.read()
+
+
+def read_config(path):
+    """Lines: Category | Display name | playlist id base | guide id (optional)."""
+    wanted = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 3 or not all(parts[:3]):
+                sys.exit(f"{path}:{n}: expected 'Category | Name | playlist-id [| guide-id]'")
+            wanted.append({
+                "group": parts[0], "name": parts[1], "pid": parts[2],
+                "epg": parts[3] if len(parts) > 3 and parts[3] else parts[2],
+            })
+    return wanted
+
+
+def parse_playlist(text):
+    """Yield dicts with attrs, title, extra option lines and the stream URL."""
+    entry = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXTINF"):
+            attrs = dict(ATTR_RE.findall(line))
+            # The title follows the last comma outside the quoted attributes.
+            title = ATTR_RE.sub("", line).rsplit(",", 1)[-1].strip()
+            entry = {"attrs": attrs, "title": title, "opts": []}
+        elif entry is not None and line.startswith("#"):
+            entry["opts"].append(line)
+        elif entry is not None and line:
+            entry["url"] = line
+            yield entry
+            entry = None
+
+
+def score(entry):
+    """Higher is better: no warning tags first, then resolution."""
+    title = entry["title"]
+    penalty = 0
+    if "[Geo-blocked]" in title:
+        penalty += 2
+    if "[Not 24/7]" in title:
+        penalty += 1
+    res = re.search(r"\((\d{3,4})p\)", title)
+    return (-penalty, int(res.group(1)) if res else 0)
+
+
+def alive(entry):
+    """True when the stream URL answers with something that looks like media."""
+    headers = {}
+    for opt in entry["opts"]:
+        m = re.match(r"#EXTVLCOPT:http-(user-agent|referrer)=(.*)", opt)
+        if m:
+            headers["User-Agent" if m.group(1) == "user-agent" else "Referer"] = m.group(2)
+    if entry["attrs"].get("http-user-agent"):
+        headers["User-Agent"] = entry["attrs"]["http-user-agent"]
+    if entry["attrs"].get("http-referrer"):
+        headers["Referer"] = entry["attrs"]["http-referrer"]
+    try:
+        body = fetch(entry["url"], timeout=10, limit=2048, headers=headers)
+    except Exception:
+        return False
+    head = body.lstrip()[:200]
+    if head.startswith(b"<!DOCTYPE html") or head.startswith(b"<html"):
+        return False
+    return len(body) > 0
+
+
+def build_playlist(wanted, base_url, check):
+    by_id = {}
+    for cc in COUNTRIES:
+        text = fetch(PLAYLIST_URL.format(cc=cc)).decode("utf-8", "replace")
+        for e in parse_playlist(text):
+            pid = e["attrs"].get("tvg-id", "").split("@")[0].lower()
+            if pid:
+                by_id.setdefault(pid, []).append(e)
+
+    picks, missing, dead = [], [], []
+    for w in wanted:
+        cands = sorted(by_id.get(w["pid"].lower(), []), key=score, reverse=True)
+        # The same stream is often listed in several country playlists.
+        seen, uniq = set(), []
+        for c in cands:
+            if c["url"] not in seen:
+                seen.add(c["url"])
+                uniq.append(c)
+        if not uniq:
+            missing.append(w["name"])
+        picks.append((w, uniq))
+
+    if check:
+        flat = [c for _, cands in picks for c in cands]
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            for c, ok in zip(flat, pool.map(alive, flat)):
+                c["alive"] = ok
+
+    lines = [f'#EXTM3U url-tvg="{base_url}/dach-epg.xml"']
+    chosen = []
+    for w, cands in picks:
+        live = [c for c in cands if c.get("alive", True)]
+        if not live:
+            if cands:
+                dead.append(w["name"])
+            continue
+        c = live[0]
+        attrs = {
+            "tvg-id": w["epg"], "tvg-name": w["name"],
+            "tvg-logo": c["attrs"].get("tvg-logo", ""), "group-title": w["group"],
+        }
+        for k in ("http-user-agent", "http-referrer"):
+            if c["attrs"].get(k):
+                attrs[k] = c["attrs"][k]
+        attr_text = " ".join(f'{k}="{v}"' for k, v in attrs.items() if v)
+        lines.append(f'#EXTINF:-1 {attr_text},{w["name"]}')
+        lines.extend(c["opts"])
+        lines.append(c["url"])
+        chosen.append(w)
+    return "\n".join(lines) + "\n", chosen, missing, dead
+
+
+def build_epg(chosen, days):
+    """Copy channel and programme elements for the chosen guide ids only."""
+    want = {html.unescape(w["epg"]).lower(): w for w in chosen}
+    now = datetime.now(timezone.utc)
+    lo = (now - timedelta(hours=6)).strftime("%Y%m%d%H%M%S")
+    hi = (now + timedelta(days=days)).strftime("%Y%m%d%H%M%S")
+    channels, programmes, found = [], [], set()
+    for cc in COUNTRIES:
+        try:
+            text = fetch(EPG_URL.format(cc=cc), timeout=300).decode("utf-8", "replace")
+        except Exception as e:
+            print(f"guide {cc}: {e}", file=sys.stderr)
+            continue
+        # A channel can appear in several country files; the first one wins.
+        local = {}
+        for m in re.finditer(r'<channel id="([^"]*)">.*?</channel>', text, re.S):
+            key = html.unescape(m.group(1)).lower()
+            if key in want and key not in found:
+                local[m.group(1)] = want[key]
+                w = want[key]
+                channels.append(
+                    f'  <channel id="{html.escape(w["epg"], quote=True)}">'
+                    f'<display-name>{html.escape(w["name"])}</display-name></channel>')
+        for m in re.finditer(r'<programme ([^>]*)>(.*?)</programme>', text, re.S):
+            head = m.group(1)
+            ch = re.search(r'channel="([^"]*)"', head)
+            if not ch or ch.group(1) not in local:
+                continue
+            start = re.search(r'start="(\d{14})', head)
+            stop = re.search(r'stop="(\d{14})', head)
+            if not start or start.group(1) > hi or (stop and stop.group(1) < lo):
+                continue
+            w = local[ch.group(1)]
+            head = head.replace(ch.group(0), f'channel="{html.escape(w["epg"], quote=True)}"')
+            programmes.append(f"  <programme {head}>{m.group(2)}</programme>")
+        found.update(html.unescape(k).lower() for k in local)
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="dach-playlist-builder">\n'
+           + "\n".join(channels) + "\n" + "\n".join(programmes) + "\n</tv>\n")
+    no_guide = [w["name"] for k, w in want.items() if k not in found]
+    return xml, len(programmes), no_guide
+
+
+def write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", default=os.path.join(here, "channels.conf"))
+    ap.add_argument("--out", default=os.path.join(here, "out"))
+    ap.add_argument("--base-url", required=True, help="public URL the out directory is served at")
+    ap.add_argument("--days", type=int, default=3, help="guide days to keep (default 3)")
+    ap.add_argument("--no-check", action="store_true", help="skip the stream liveness check")
+    args = ap.parse_args()
+
+    started = time.time()
+    wanted = read_config(args.config)
+    os.makedirs(args.out, exist_ok=True)
+    playlist, chosen, missing, dead = build_playlist(wanted, args.base_url.rstrip("/"), not args.no_check)
+    if not chosen:
+        sys.exit("no channel left; keeping the previous files")
+    xml, n_prog, no_guide = build_epg(chosen, args.days)
+    write_atomic(os.path.join(args.out, "dach.m3u"), playlist)
+    if n_prog:
+        write_atomic(os.path.join(args.out, "dach-epg.xml"), xml)
+    else:
+        print("guide: no programmes found; keeping the previous guide", file=sys.stderr)
+
+    print(f"{datetime.now():%Y-%m-%d %H:%M} channels {len(chosen)}/{len(wanted)}, "
+          f"programmes {n_prog}, guide {len(xml) // 1024} KiB, {time.time() - started:.0f} s")
+    for label, names in (("not in playlists", missing), ("no working stream", dead),
+                         ("no guide data", no_guide)):
+        if names:
+            print(f"  {label}: {', '.join(names)}")
+
+
+if __name__ == "__main__":
+    main()

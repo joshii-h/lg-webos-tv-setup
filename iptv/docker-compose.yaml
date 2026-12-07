@@ -1,0 +1,22 @@
+# Serves the generated playlist and guide (./out) behind Traefik.
+# Replace iptv.example.org with your own host name.
+services:
+  iptv:
+    image: nginx:alpine
+    container_name: iptv
+    restart: unless-stopped
+    mem_limit: 32m
+    volumes:
+      - ./out:/usr/share/nginx/html:ro
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.iptv.rule=Host(`iptv.example.org`)"
+      - "traefik.http.routers.iptv.entrypoints=websecure"
+      - "traefik.http.routers.iptv.tls.certresolver=letsencrypt"
+      - "traefik.http.services.iptv.loadbalancer.server.port=80"
+
+networks:
+  proxy:
+    external: true
