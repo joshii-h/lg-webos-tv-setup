@@ -17,6 +17,26 @@ services:
       - "traefik.http.routers.iptv.tls.certresolver=letsencrypt"
       - "traefik.http.services.iptv.loadbalancer.server.port=80"
 
+  # Optional (build_dach.py --deint-url): re-encodes streams with unflagged
+  # interlacing on demand. build_dach.py writes ./deint/mediamtx.yml.
+  iptv-deint:
+    image: bluenviron/mediamtx:latest-ffmpeg
+    container_name: iptv-deint
+    restart: unless-stopped
+    command: /cfg/mediamtx.yml
+    cpus: 4
+    mem_limit: 2g
+    volumes:
+      - ./deint:/cfg:ro
+    networks:
+      - proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.iptv-deint.rule=Host(`iptv.example.org`) && PathPrefix(`/live/`)"
+      - "traefik.http.routers.iptv-deint.entrypoints=websecure"
+      - "traefik.http.routers.iptv-deint.tls.certresolver=letsencrypt"
+      - "traefik.http.services.iptv-deint.loadbalancer.server.port=8888"
+
 networks:
   proxy:
     external: true

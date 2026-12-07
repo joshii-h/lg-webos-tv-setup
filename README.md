@@ -220,6 +220,20 @@ Their streams compete with the iptv-org ones, the Kodinerds list adds its own
 German channels, and of several working streams the one with the highest measured
 resolution wins.
 
+Some third-party streams carry interlaced video that is not flagged as such, so the TV
+shows it with comb lines. With `--deint-url` the script samples every stream that has
+no quality levels of its own with ffmpeg, writes `deint/mediamtx.yml` and points the
+affected channels at the `iptv-deint` service of the compose file. That service
+(MediaMTX) starts one ffmpeg per channel when somebody tunes in, deinterlaces and
+re-encodes, and stops 20 seconds after the last viewer left. Put a random string at the
+end of the URL so nobody else can use the relay:
+
+```sh
+python3 build_dach.py --base-url https://iptv.example.org --auto-lang deu --extra \
+  --deint-url https://iptv.example.org/live/<secret> \
+  --ffmpeg "docker exec iptv-deint timeout 100 ffmpeg"
+```
+
 Channel logos are copied to `out/logos/` and the playlist points there. Most logos
 in the iptv-org lists sit on imgur, which answers the requests of a TV web app with
 HTTP 429, so they would stay blank otherwise.

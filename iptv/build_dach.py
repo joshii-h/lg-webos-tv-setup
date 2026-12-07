@@ -11,6 +11,9 @@ Standard library only. Run daily (stream URLs and guide data both go stale).
 import argparse
 import concurrent.futures
 import hashlib
+import json
+import shlex
+import subprocess
 import html
 import os
 import re
@@ -129,15 +132,7 @@ def alive(entry):
 
     Stores the highest resolution a master playlist offers in entry["height"].
     """
-    headers = {}
-    for opt in entry["opts"]:
-        m = re.match(r"#EXTVLCOPT:http-(user-agent|referrer)=(.*)", opt)
-        if m:
-            headers["User-Agent" if m.group(1) == "user-agent" else "Referer"] = m.group(2)
-    if entry["attrs"].get("http-user-agent"):
-        headers["User-Agent"] = entry["attrs"]["http-user-agent"]
-    if entry["attrs"].get("http-referrer"):
-        headers["Referer"] = entry["attrs"]["http-referrer"]
+    headers = stream_headers(entry)
     try:
         body = fetch(entry["url"], timeout=10, limit=32768, headers=headers)
     except Exception:
@@ -177,6 +172,143 @@ def mirror_logo(url, out_dir, base_url):
         except Exception:
             return url
     return f"{base_url}/logos/{name}"
+
+
+def stream_headers(entry):
+    """Request headers a playlist entry asks for."""
+    headers = {}
+    for opt in entry["opts"]:
+        m = re.match(r"#EXTVLCOPT:http-(user-agent|referrer)=(.*)", opt)
+        if m:
+            headers["User-Agent" if m.group(1) == "user-agent" else "Referer"] = m.group(2)
+    if entry["attrs"].get("http-user-agent"):
+        headers["User-Agent"] = entry["attrs"]["http-user-agent"]
+    if entry["attrs"].get("http-referrer"):
+        headers["Referer"] = entry["attrs"]["http-referrer"]
+    return headers
+
+
+def ffmpeg_input(entry):
+    """ffmpeg arguments that open the stream of a playlist entry."""
+    headers = stream_headers(entry)
+    args = []
+    if "User-Agent" in headers:
+        args += ["-user_agent", headers["User-Agent"]]
+    if "Referer" in headers:
+        args += ["-referer", headers["Referer"]]
+    return args + ["-i", entry["url"]]
+
+
+def probe_interlace(entry, ffmpeg):
+    """Decode a few seconds and count frames that show interlacing combs.
+
+    A stream whose frames are flagged as interlaced is left alone, the TV
+    deinterlaces that itself. The trouble is interlaced video encoded as if it
+    were progressive.
+    """
+    cmd = shlex.split(ffmpeg) + ["-nostdin", "-hide_banner", "-t", "30"] + ffmpeg_input(entry) + [
+        "-an", "-vf", "idet", "-f", "null", "-"]
+    try:
+        err = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=120).stderr
+    except Exception:
+        return None
+    # ffmpeg prints the line twice, the first time with zeros.
+    counts = re.findall(r"Multi frame detection: TFF:\s*(\d+) BFF:\s*(\d+) Progressive:\s*(\d+)", err)
+    video = re.search(r"Stream #0[^\n]*Video:[^\n]*", err)
+    if not counts or not video:
+        return None
+    tff, bff, progressive = (int(n) for n in counts[-1])
+    combed, total = tff + bff, tff + bff + progressive
+    if not total:
+        return None
+    size = re.search(r"\b\d{3,4}x(\d{3,4})\b", video.group(0))
+    return {
+        "combed": combed, "frames": total,
+        "flagged": bool(re.search(r"(?:top|bottom)(?: coded)? first", video.group(0))),
+        "height": int(size.group(1)) if size else 0,
+    }
+
+
+def find_interlaced(selected, ffmpeg, cache_path):
+    """Mark the entries whose stream needs deinterlacing with entry["deint"]."""
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    now = time.time()
+
+    def fresh(entry):
+        hit = cache.get(entry["url"])
+        if not hit:
+            return False
+        # Combing comes and goes with the programme: a hit stays for a month,
+        # SD streams without one are tested on every run, HD ones weekly.
+        if hit["bad"]:
+            return now - hit["t"] < 30 * 86400
+        return hit["height"] > 576 and now - hit["t"] < 7 * 86400
+
+    # Streams with several quality levels are left alone: those are the
+    # broadcasters' own adaptive streams, and relaying would cost that.
+    single = [c for _, c in selected if "height" not in c]
+    todo = [c for c in single if not fresh(c)]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for c, r in zip(todo, pool.map(lambda c: probe_interlace(c, ffmpeg), todo)):
+            if r is None:
+                continue
+            old = cache.get(c["url"])
+            bad = (not r["flagged"] and r["frames"] >= 50
+                   and r["combed"] >= r["frames"] * 0.1)
+            if not bad and old and old["bad"] and now - old["t"] < 30 * 86400:
+                continue
+            cache[c["url"]] = {"bad": bad, "height": r["height"], "t": now}
+    host = lambda url: url.split("/")[2] if url.count("/") >= 2 else url
+    # A provider that does this to three channels does it to all of them,
+    # it only does not show in every sample.
+    hits = {}
+    for c in single:
+        if cache.get(c["url"], {}).get("bad"):
+            hits[host(c["url"])] = hits.get(host(c["url"]), 0) + 1
+    bad_hosts = {h for h, n in hits.items() if n >= 3}
+    count = 0
+    for c in single:
+        hit = cache.get(c["url"])
+        if hit and (hit["bad"] or host(c["url"]) in bad_hosts):
+            c["deint"] = hit["height"]
+            count += 1
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    write_atomic(cache_path, json.dumps(cache, indent=1))
+    return count
+
+
+def deint_config(selected, prefix):
+    """MediaMTX configuration: one on-demand ffmpeg per stream to deinterlace."""
+    lines = [
+        "# Written by build_dach.py, do not edit.",
+        "logLevel: warn", "rtmp: no", "webrtc: no", "srt: no",
+        "hls: yes", "hlsAddress: :8888", "hlsVariant: mpegts",
+        "hlsSegmentCount: 7", "hlsSegmentDuration: 2s", "hlsAlwaysRemux: no",
+        "paths:",
+    ]
+    for w, c in selected:
+        if "deint" not in c:
+            continue
+        rate = "4M" if c["deint"] <= 576 else "8M"
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-reconnect", "1",
+               "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] + ffmpeg_input(c) + [
+            "-vf", "bwdif=mode=send_frame:parity=auto:deint=all",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", rate,
+            "-bufsize", rate, "-g", "50", "-c:a", "aac", "-b:a", "128k",
+            "-f", "rtsp", "-rtsp_transport", "tcp"]
+        command = " ".join(shlex.quote(a) for a in cmd) + " rtsp://localhost:8554/$MTX_PATH"
+        lines += [
+            f"  {json.dumps(prefix + '/' + c['slug'])}:",
+            f"    runOnDemand: {json.dumps(command)}",
+            "    runOnDemandRestart: yes",
+            "    runOnDemandStartTimeout: 25s",
+            "    runOnDemandCloseAfter: 20s",
+        ]
+    return "\n".join(lines) + "\n"
 
 
 def clean_title(title):
@@ -257,7 +389,8 @@ def auto_channels(entries, known, skip):
     return sorted(found.values(), key=lambda w: (order.index(w["group"]), w["name"].lower()))
 
 
-def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None, extra=False):
+def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None, extra=False,
+                   deint=None):
     by_id = {}
     sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
     if auto_lang:
@@ -293,15 +426,26 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             for c, ok in zip(flat, pool.map(alive, flat)):
                 c["alive"] = ok
 
-    lines = [f'#EXTM3U url-tvg="{base_url}/dach-epg.xml"']
-    chosen = []
+    selected = []
     for w, cands in picks:
         live = sorted((c for c in cands if c.get("alive", True)), key=score, reverse=True)
-        if not live:
-            if cands:
-                dead.append(w["name"])
-            continue
-        c = live[0]
+        if live:
+            selected.append((w, dict(live[0])))
+        elif cands:
+            dead.append(w["name"])
+    n_deint = 0
+    if deint:
+        # deint["url"] ends in the MediaMTX path prefix, e.g. https://host/live/<secret>.
+        prefix = deint["url"].split("/", 3)[3].strip("/")
+        for w, c in selected:
+            c["slug"] = re.sub(r"[^a-z0-9]+", "", w["pid"].lower()) or hashlib.sha1(
+                w["pid"].encode()).hexdigest()[:10]
+        n_deint = find_interlaced(selected, deint["ffmpeg"], os.path.join(deint["dir"], "cache.json"))
+        write_atomic(os.path.join(deint["dir"], "mediamtx.yml"), deint_config(selected, prefix))
+
+    lines = [f'#EXTM3U url-tvg="{base_url}/dach-epg.xml"']
+    chosen = []
+    for w, c in selected:
         logo = c["attrs"].get("tvg-logo", "")
         if logo and out_dir:
             logo = mirror_logo(logo, out_dir, base_url)
@@ -309,15 +453,19 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
             "tvg-id": w["epg"], "tvg-name": w["name"],
             "tvg-logo": logo, "group-title": w["group"],
         }
+        relayed = "deint" in c
         for k in ("http-user-agent", "http-referrer"):
-            if c["attrs"].get(k):
+            if c["attrs"].get(k) and not relayed:
                 attrs[k] = c["attrs"][k]
         attr_text = " ".join(f'{k}="{v}"' for k, v in attrs.items() if v)
         lines.append(f'#EXTINF:-1 {attr_text},{w["name"]}')
-        lines.extend(c["opts"])
-        lines.append(c["url"])
+        if relayed:
+            lines.append(f'{deint["url"].rstrip("/")}/{c["slug"]}/index.m3u8')
+        else:
+            lines.extend(c["opts"])
+            lines.append(c["url"])
         chosen.append(w)
-    return "\n".join(lines) + "\n", chosen, missing, dead
+    return "\n".join(lines) + "\n", chosen, missing, dead, n_deint
 
 
 def build_epg(chosen, days):
@@ -382,14 +530,24 @@ def main():
                          "that channels.conf does not name, sorted into fixed categories")
     ap.add_argument("--extra", action="store_true",
                     help="also use the lists in EXTRA_PLAYLISTS (more streams and channels)")
+    ap.add_argument("--deint-url", metavar="URL",
+                    help="public URL of the MediaMTX relay including a secret path, e.g. "
+                         "https://host/live/<secret>; streams with unflagged interlacing go through it")
+    ap.add_argument("--deint-dir", default=os.path.join(here, "deint"),
+                    help="where mediamtx.yml and the detection cache are written")
+    ap.add_argument("--ffmpeg", default="ffmpeg",
+                    help="ffmpeg command for the detection, e.g. 'docker exec iptv-deint ffmpeg'")
     args = ap.parse_args()
 
     started = time.time()
     wanted, skip = read_config(args.config)
     os.makedirs(args.out, exist_ok=True)
-    playlist, chosen, missing, dead = build_playlist(
+    deint = None
+    if args.deint_url:
+        deint = {"url": args.deint_url, "dir": args.deint_dir, "ffmpeg": args.ffmpeg}
+    playlist, chosen, missing, dead, n_deint = build_playlist(
         wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip, args.out,
-        args.extra)
+        args.extra, deint)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)
@@ -401,7 +559,8 @@ def main():
 
     print(f"{datetime.now():%Y-%m-%d %H:%M} channels {len(chosen)} "
           f"({len(wanted)} from channels.conf), {len(chosen) - len(no_guide)} with guide, "
-          f"programmes {n_prog}, guide {len(xml) // 1024} KiB, {time.time() - started:.0f} s")
+          f"programmes {n_prog}, guide {len(xml) // 1024} KiB, "
+          f"{n_deint} deinterlaced, {time.time() - started:.0f} s")
     named = {w["name"] for w in wanted}
     for label, names in (("not in playlists", missing), ("no working stream", dead),
                          ("no guide data", no_guide)):
