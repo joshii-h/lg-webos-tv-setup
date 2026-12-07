@@ -211,7 +211,8 @@ full XMLTV guides are 30-60 MB each, too much for a TV with 1.7 GB RAM.
 
 With `--auto-lang deu` the script also takes every channel of the iptv-org
 language list that `channels.conf` does not name and sorts it into fixed
-categories (`AUTO_GROUPS` in the script). That list is of mixed origin; most of
+categories (`AUTO_GROUPS` in the script). Lines `!group <category>` and `!id <playlist-id>`
+in `channels.conf` leave channels out again. That list is of mixed origin; most of
 those channels have no guide data.
 
 Run it twice a day on any always-on machine and serve `out/` over HTTPS

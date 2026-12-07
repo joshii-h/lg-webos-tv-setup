@@ -50,11 +50,18 @@ def fetch(url, timeout=120, limit=None, headers=None):
 
 def read_config(path):
     """Lines: Category | Display name | playlist id base | guide id (optional)."""
-    wanted = []
+    wanted, skip = [], {"groups": set(), "ids": set()}
     with open(path, encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             line = line.split("#", 1)[0].strip()
             if not line:
+                continue
+            if line.startswith("!"):
+                # "!group Name" or "!id playlist-id": leave these out of --auto-lang.
+                kind, _, value = line[1:].strip().partition(" ")
+                if kind not in ("group", "id") or not value.strip():
+                    sys.exit(f"{path}:{n}: expected '!group <category>' or '!id <playlist-id>'")
+                skip[kind + "s"].add(value.strip().lower())
                 continue
             parts = [p.strip() for p in line.split("|")]
             if len(parts) < 3 or not all(parts[:3]):
@@ -63,7 +70,7 @@ def read_config(path):
                 "group": parts[0], "name": parts[1], "pid": parts[2],
                 "epg": parts[3] if len(parts) > 3 and parts[3] else parts[2],
             })
-    return wanted
+    return wanted, skip
 
 
 def parse_playlist(text):
@@ -124,7 +131,7 @@ def clean_title(title):
     return title.strip()
 
 
-def auto_channels(entries, known):
+def auto_channels(entries, known, skip):
     """Config-style entries for every listed channel that the config lacks."""
     group_of = {src: name for name, srcs in AUTO_GROUPS.items() for src in srcs}
     order = list(AUTO_GROUPS)
@@ -134,14 +141,17 @@ def auto_channels(entries, known):
         if not raw or raw.lower() in known or raw.lower() in found:
             continue
         source_group = e["attrs"].get("group-title", "Undefined").split(";")[0]
+        group = group_of.get(source_group, "Weitere Sender")
+        if raw.lower() in skip["ids"] or group.lower() in skip["groups"]:
+            continue
         found[raw.lower()] = {
-            "group": group_of.get(source_group, "Weitere Sender"),
+            "group": group,
             "name": clean_title(e["title"]), "pid": raw, "epg": raw,
         }
     return sorted(found.values(), key=lambda w: (order.index(w["group"]), w["name"].lower()))
 
 
-def build_playlist(wanted, base_url, check, auto_lang=None):
+def build_playlist(wanted, base_url, check, auto_lang=None, skip=None):
     by_id = {}
     sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
     if auto_lang:
@@ -153,7 +163,8 @@ def build_playlist(wanted, base_url, check, auto_lang=None):
             if pid:
                 by_id.setdefault(pid, []).append(e)
         if auto_lang and url == sources[-1]:
-            wanted = wanted + auto_channels(entries, {w["pid"].lower() for w in wanted})
+            wanted = wanted + auto_channels(
+                entries, {w["pid"].lower() for w in wanted}, skip or {"groups": set(), "ids": set()})
 
     picks, missing, dead = [], [], []
     for w in wanted:
@@ -261,10 +272,10 @@ def main():
     args = ap.parse_args()
 
     started = time.time()
-    wanted = read_config(args.config)
+    wanted, skip = read_config(args.config)
     os.makedirs(args.out, exist_ok=True)
     playlist, chosen, missing, dead = build_playlist(
-        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang)
+        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)
