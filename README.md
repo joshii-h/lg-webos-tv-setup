@@ -58,6 +58,11 @@ Host tv
   LG Gallery+, Music, Home Office, Learning) were dropped again after a reboot.
   Hide those in the launcher instead.
 - **Luma's `home.sh enable` asks y/n.** Non-interactive: `echo y | sh home.sh enable`.
+- **A Luma in-app update can drop the Home takeover.** The update installs, the
+  takeover fails and LG Home is restored (`/var/lib/luma-update/update.log`).
+  Run `home.sh enable` again; remove the stale `/var/lib/luma-update/result*.json`
+  or Luma shows "update failed" at every start. Check `background` in
+  `preferences.json` afterwards: `wallpaper_cycle` may have rotated the wallpaper.
 - **Luma and a modified LG Home don't mix.** Luma refuses to take over while any
   other bind mount sits on or below `/usr/palm/applications/com.webos.app.home`.
 - **Cold boot:** Homebrew `init.d` hooks run ~50 s into boot, so Live TV / LG Home
@@ -81,12 +86,19 @@ An update can remove root, and current firmware usually can't be re-rooted.
      ln -sf /media/developer/customhome/block-lg-hosts.sh /var/lib/webosbrew/init.d/20-block-lg-hosts'
    ```
 
-   Do **not** block `lgtvsdp.com` / `lgappstv.com` (Content Store) or
-   `lgsmartweb.com` (voice search).
+   Do **not** block `lgtvsdp.com` / `lgappstv.com` (Content Store),
+   `ngfts.lge.com` / `aic-ngfts.lge.com` (app package downloads; blocking them
+   breaks app installs and updates) or `lgsmartweb.com` (voice search).
 4. Network-wide, a DNS filter (AdGuard Home, Pi-hole) with HaGeZi/OISD lists
    already blocks most of these. If your router has a second public DNS server
    as fallback, check that it filters too: mine answered from the unfiltered
-   fallback and LG traffic slipped through.
+   fallback and LG traffic slipped through. Some TV lists also block
+   `ngfts.lge.com` / `aic-ngfts.lge.com`; allowlist both
+   (`@@||ngfts.lge.com^`, `@@||aic-ngfts.lge.com^`) or app updates fail.
+   Do not wildcard-block `tv.wiselg.com` in the DNS filter either: on webOS 24+
+   the Content Store catalogue and downloads use `eic.tv.wiselg.com`,
+   `eic-gfts.tv.wiselg.com` and `ngfts.tv.wiselg.com`. With `||tv.wiselg.com^`
+   blocked the store stays empty; allowlist those three hosts.
 5. Disable telnet in Homebrew Channel once SSH key login works.
 
 ## 2. Turn off ads, recommendations and ACR
