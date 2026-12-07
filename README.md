@@ -209,6 +209,11 @@ full XMLTV guides are 30-60 MB each, too much for a TV with 1.7 GB RAM.
 - the playlist header points at the guide (`url-tvg`), so the player finds it
   on its own.
 
+With `--auto-lang deu` the script also takes every channel of the iptv-org
+language list that `channels.conf` does not name and sorts it into fixed
+categories (`AUTO_GROUPS` in the script). That list is of mixed origin; most of
+those channels have no guide data.
+
 Run it twice a day on any always-on machine and serve `out/` over HTTPS
 ([`iptv/docker-compose.yaml`](iptv/docker-compose.yaml) for nginx behind Traefik):
 

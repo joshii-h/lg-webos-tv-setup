@@ -20,7 +20,24 @@ from datetime import datetime, timedelta, timezone
 
 PLAYLIST_URL = "https://iptv-org.github.io/iptv/countries/{cc}.m3u"
 EPG_URL = "https://iptv-epg.org/files/epg-{cc}.xml"
+LANGUAGE_URL = "https://iptv-org.github.io/iptv/languages/{lang}.m3u"
 COUNTRIES = ("ch", "de", "at")
+# Categories for channels taken over automatically (--auto-lang), keyed by the
+# first group-title of the source playlist, in the order they appear on the TV.
+AUTO_GROUPS = {
+    "Serien & Unterhaltung": ("Series", "Comedy", "Entertainment", "Animation", "Family", "Classic"),
+    "Filme": ("Movies",),
+    "Doku & Wissen": ("Documentary", "Education", "Culture", "Cooking", "Lifestyle", "Travel",
+                      "Outdoor", "Science", "Weather", "Auto", "Business"),
+    "Kinder": ("Kids",),
+    "Sport": ("Sports",),
+    "Musik": ("Music",),
+    "Nachrichten": ("News", "Legislative"),
+    "Regional": ("General",),
+    "Weitere Sender": ("Undefined",),
+    "Shopping": ("Shop",),
+    "Religion": ("Religious",),
+}
 UA = "Mozilla/5.0 (X11; Linux x86_64) dach-playlist-builder"
 ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
 
@@ -100,14 +117,43 @@ def alive(entry):
     return len(body) > 0
 
 
-def build_playlist(wanted, base_url, check):
+def clean_title(title):
+    """'ZDFneo (1080p) [Geo-blocked]' -> 'ZDFneo'."""
+    title = re.sub(r"\s*\[[^\]]*\]", "", title)
+    title = re.sub(r"\s*\((?:\d{3,4}p|Germany)\)", "", title)
+    return title.strip()
+
+
+def auto_channels(entries, known):
+    """Config-style entries for every listed channel that the config lacks."""
+    group_of = {src: name for name, srcs in AUTO_GROUPS.items() for src in srcs}
+    order = list(AUTO_GROUPS)
+    found = {}
+    for e in entries:
+        raw = e["attrs"].get("tvg-id", "").split("@")[0]
+        if not raw or raw.lower() in known or raw.lower() in found:
+            continue
+        source_group = e["attrs"].get("group-title", "Undefined").split(";")[0]
+        found[raw.lower()] = {
+            "group": group_of.get(source_group, "Weitere Sender"),
+            "name": clean_title(e["title"]), "pid": raw, "epg": raw,
+        }
+    return sorted(found.values(), key=lambda w: (order.index(w["group"]), w["name"].lower()))
+
+
+def build_playlist(wanted, base_url, check, auto_lang=None):
     by_id = {}
-    for cc in COUNTRIES:
-        text = fetch(PLAYLIST_URL.format(cc=cc)).decode("utf-8", "replace")
-        for e in parse_playlist(text):
+    sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
+    if auto_lang:
+        sources.append(LANGUAGE_URL.format(lang=auto_lang))
+    for url in sources:
+        entries = list(parse_playlist(fetch(url).decode("utf-8", "replace")))
+        for e in entries:
             pid = e["attrs"].get("tvg-id", "").split("@")[0].lower()
             if pid:
                 by_id.setdefault(pid, []).append(e)
+        if auto_lang and url == sources[-1]:
+            wanted = wanted + auto_channels(entries, {w["pid"].lower() for w in wanted})
 
     picks, missing, dead = [], [], []
     for w in wanted:
@@ -209,12 +255,16 @@ def main():
     ap.add_argument("--base-url", required=True, help="public URL the out directory is served at")
     ap.add_argument("--days", type=int, default=3, help="guide days to keep (default 3)")
     ap.add_argument("--no-check", action="store_true", help="skip the stream liveness check")
+    ap.add_argument("--auto-lang", metavar="CODE",
+                    help="also take every channel of this iptv-org language list (e.g. deu) "
+                         "that channels.conf does not name, sorted into fixed categories")
     args = ap.parse_args()
 
     started = time.time()
     wanted = read_config(args.config)
     os.makedirs(args.out, exist_ok=True)
-    playlist, chosen, missing, dead = build_playlist(wanted, args.base_url.rstrip("/"), not args.no_check)
+    playlist, chosen, missing, dead = build_playlist(
+        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)
@@ -224,12 +274,17 @@ def main():
     else:
         print("guide: no programmes found; keeping the previous guide", file=sys.stderr)
 
-    print(f"{datetime.now():%Y-%m-%d %H:%M} channels {len(chosen)}/{len(wanted)}, "
+    print(f"{datetime.now():%Y-%m-%d %H:%M} channels {len(chosen)} "
+          f"({len(wanted)} from channels.conf), {len(chosen) - len(no_guide)} with guide, "
           f"programmes {n_prog}, guide {len(xml) // 1024} KiB, {time.time() - started:.0f} s")
+    named = {w["name"] for w in wanted}
     for label, names in (("not in playlists", missing), ("no working stream", dead),
                          ("no guide data", no_guide)):
-        if names:
-            print(f"  {label}: {', '.join(names)}")
+        mine = [n for n in names if n in named]
+        if mine:
+            print(f"  {label}: {', '.join(mine)}")
+        if len(names) > len(mine):
+            print(f"  {label} (auto): {len(names) - len(mine)} channels")
 
 
 if __name__ == "__main__":
