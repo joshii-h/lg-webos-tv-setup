@@ -23,6 +23,22 @@ PLAYLIST_URL = "https://iptv-org.github.io/iptv/countries/{cc}.m3u"
 EPG_URL = "https://iptv-epg.org/files/epg-{cc}.xml"
 LANGUAGE_URL = "https://iptv-org.github.io/iptv/languages/{lang}.m3u"
 COUNTRIES = ("ch", "de", "at")
+# Further public lists. Their streams compete with the iptv-org ones for every
+# channel they share. A list with a category map also adds its own channels
+# (German-language list); without one it only supplies alternative streams.
+KODINERDS_GROUPS = {
+    "Vollprogramm": "Weitere Sender", "Spartenprogramm": "Weitere Sender",
+    "Regional": "Regional", "Lokal": "Regional", "Nachrichten": "Nachrichten",
+    "Musik": "Musik", "Sport": "Sport", "Kinder": "Kinder", "Extra": "Event-Kanäle",
+    "Religion": "Religion", "Teleshopping": "Shopping",
+}
+EXTRA_PLAYLISTS = (
+    ("https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/kodi/kodi_tv.m3u",
+     KODINERDS_GROUPS),
+    ("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_germany.m3u8", None),
+    ("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_switzerland.m3u8", None),
+    ("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlists/playlist_austria.m3u8", None),
+)
 # Categories for channels taken over automatically (--auto-lang), keyed by the
 # first group-title of the source playlist, in the order they appear on the TV.
 AUTO_GROUPS = {
@@ -35,6 +51,7 @@ AUTO_GROUPS = {
     "Musik": ("Music",),
     "Nachrichten": ("News", "Legislative"),
     "Regional": ("General",),
+    "Event-Kanäle": (),
     "Weitere Sender": ("Undefined",),
     "Shopping": ("Shop",),
     "Religion": ("Religious",),
@@ -93,19 +110,25 @@ def parse_playlist(text):
 
 
 def score(entry):
-    """Higher is better: no warning tags first, then resolution."""
+    """Higher is better: no warning tags first, then resolution.
+
+    The resolution measured by alive() counts before the one the title claims.
+    """
     title = entry["title"]
     penalty = 0
-    if "[Geo-blocked]" in title:
+    if "[Geo-blocked]" in title or "\u24bc" in title:
         penalty += 2
     if "[Not 24/7]" in title:
         penalty += 1
     res = re.search(r"\((\d{3,4})p\)", title)
-    return (-penalty, int(res.group(1)) if res else 0)
+    return (-penalty, entry.get("height") or (int(res.group(1)) if res else 0))
 
 
 def alive(entry):
-    """True when the stream URL answers with something that looks like media."""
+    """True when the stream URL answers with something that looks like media.
+
+    Stores the highest resolution a master playlist offers in entry["height"].
+    """
     headers = {}
     for opt in entry["opts"]:
         m = re.match(r"#EXTVLCOPT:http-(user-agent|referrer)=(.*)", opt)
@@ -116,12 +139,15 @@ def alive(entry):
     if entry["attrs"].get("http-referrer"):
         headers["Referer"] = entry["attrs"]["http-referrer"]
     try:
-        body = fetch(entry["url"], timeout=10, limit=2048, headers=headers)
+        body = fetch(entry["url"], timeout=10, limit=32768, headers=headers)
     except Exception:
         return False
     head = body.lstrip()[:200]
     if head.startswith(b"<!DOCTYPE html") or head.startswith(b"<html"):
         return False
+    heights = [int(h) for h in re.findall(rb"RESOLUTION=\d+x(\d+)", body)]
+    if heights:
+        entry["height"] = max(heights)
     return len(body) > 0
 
 
@@ -157,7 +183,58 @@ def clean_title(title):
     """'ZDFneo (1080p) [Geo-blocked]' -> 'ZDFneo'."""
     title = re.sub(r"\s*\[[^\]]*\]", "", title)
     title = re.sub(r"\s*\((?:\d{3,4}p|Germany)\)", "", title)
+    title = re.sub(r"[\u24b6-\u24e9]", "", title)
     return title.strip()
+
+
+def name_key(name):
+    """'Das Erste HD' and 'Das Erste' compare equal."""
+    name = re.sub(r"\([^)]*\)", "", clean_title(name).lower())
+    name = re.sub(r"\b(?:hd|fhd|uhd|sd)\b", "", name)
+    return re.sub(r"[^a-z0-9äöü+]", "", name)
+
+
+def add_extra(wanted, by_id, skip):
+    """Attach the streams of EXTRA_PLAYLISTS to known channels, add new ones."""
+    wanted = list(wanted)
+    pids = {w["pid"].lower() for w in wanted}
+    names = {}
+    for w in wanted:
+        names.setdefault(name_key(w["name"]), w["pid"].lower())
+    urls = {}
+    for pid, entries in by_id.items():
+        for e in entries:
+            names.setdefault(name_key(e["title"]), pid)
+            urls.setdefault(e["url"], pid)
+    order = list(AUTO_GROUPS)
+    new = []
+    for url, groups in EXTRA_PLAYLISTS:
+        try:
+            entries = list(parse_playlist(fetch(url).decode("utf-8", "replace")))
+        except Exception as exc:
+            print(f"extra list skipped ({exc}): {url}", file=sys.stderr)
+            continue
+        for e in entries:
+            guide = e["attrs"].get("tvg-id", "").split("@")[0]
+            raw = guide.lower()
+            key = name_key(e["title"])
+            if not key:
+                continue
+            pid = raw if raw and (raw in by_id or raw in pids) else None
+            pid = pid or urls.get(e["url"]) or names.get(key)
+            if pid is None:
+                group = (groups or {}).get(e["attrs"].get("group-title", "").split(";")[0])
+                pid = raw or key
+                if not group or pid in skip["ids"] or group.lower() in skip["groups"]:
+                    continue
+                name = re.sub(r"\s+(?:HD|FHD|UHD)$", "", clean_title(e["title"]))
+                new.append({"group": group, "name": name, "pid": pid, "epg": guide or pid})
+                pids.add(pid)
+                names[key] = pid
+            urls.setdefault(e["url"], pid)
+            by_id.setdefault(pid, []).append(e)
+    new.sort(key=lambda w: (order.index(w["group"]), w["name"].lower()))
+    return wanted + new
 
 
 def auto_channels(entries, known, skip):
@@ -180,7 +257,7 @@ def auto_channels(entries, known, skip):
     return sorted(found.values(), key=lambda w: (order.index(w["group"]), w["name"].lower()))
 
 
-def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None):
+def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=None, extra=False):
     by_id = {}
     sources = [PLAYLIST_URL.format(cc=cc) for cc in COUNTRIES]
     if auto_lang:
@@ -194,6 +271,8 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
         if auto_lang and url == sources[-1]:
             wanted = wanted + auto_channels(
                 entries, {w["pid"].lower() for w in wanted}, skip or {"groups": set(), "ids": set()})
+    if extra:
+        wanted = add_extra(wanted, by_id, skip or {"groups": set(), "ids": set()})
 
     picks, missing, dead = [], [], []
     for w in wanted:
@@ -217,7 +296,7 @@ def build_playlist(wanted, base_url, check, auto_lang=None, skip=None, out_dir=N
     lines = [f'#EXTM3U url-tvg="{base_url}/dach-epg.xml"']
     chosen = []
     for w, cands in picks:
-        live = [c for c in cands if c.get("alive", True)]
+        live = sorted((c for c in cands if c.get("alive", True)), key=score, reverse=True)
         if not live:
             if cands:
                 dead.append(w["name"])
@@ -301,13 +380,16 @@ def main():
     ap.add_argument("--auto-lang", metavar="CODE",
                     help="also take every channel of this iptv-org language list (e.g. deu) "
                          "that channels.conf does not name, sorted into fixed categories")
+    ap.add_argument("--extra", action="store_true",
+                    help="also use the lists in EXTRA_PLAYLISTS (more streams and channels)")
     args = ap.parse_args()
 
     started = time.time()
     wanted, skip = read_config(args.config)
     os.makedirs(args.out, exist_ok=True)
     playlist, chosen, missing, dead = build_playlist(
-        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip, args.out)
+        wanted, args.base_url.rstrip("/"), not args.no_check, args.auto_lang, skip, args.out,
+        args.extra)
     if not chosen:
         sys.exit("no channel left; keeping the previous files")
     xml, n_prog, no_guide = build_epg(chosen, args.days)

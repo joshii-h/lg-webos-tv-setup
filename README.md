@@ -215,6 +215,11 @@ categories (`AUTO_GROUPS` in the script). Lines `!group <category>` and `!id <pl
 in `channels.conf` leave channels out again. That list is of mixed origin; most of
 those channels have no guide data.
 
+With `--extra` the script also reads the lists in `EXTRA_PLAYLISTS` (Kodinerds, Free-TV).
+Their streams compete with the iptv-org ones, the Kodinerds list adds its own
+German channels, and of several working streams the one with the highest measured
+resolution wins.
+
 Channel logos are copied to `out/logos/` and the playlist points there. Most logos
 in the iptv-org lists sit on imgur, which answers the requests of a TV web app with
 HTTP 429, so they would stay blank otherwise.
@@ -223,7 +228,7 @@ Run it twice a day on any always-on machine and serve `out/` over HTTPS
 ([`iptv/docker-compose.yaml`](iptv/docker-compose.yaml) for nginx behind Traefik):
 
 ```sh
-python3 build_dach.py --base-url https://iptv.example.org
+python3 build_dach.py --base-url https://iptv.example.org --auto-lang deu --extra
 # cron: 40 5,17 * * * cd /path/to/iptv && python3 build_dach.py --base-url https://iptv.example.org >> build.log 2>&1
 ```
 
